@@ -1,0 +1,8 @@
+# Use the complete built-in rule set.
+[extend]
+useDefault = true
+
+# Exceptions are for synthetic test fixtures only. Require both an exact
+# anchored fixture path and an exact synthetic match, with condition = "AND".
+# Do not allowlist a directory, production file, commit, or real credential.
+# A PR uses the base branch policy; new exceptions need separate review.
