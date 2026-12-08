@@ -7,3 +7,5 @@ package-lock.json
 .work/
 .vscode-test/
 .beads/.br_history/
+.jac
+/AGENTS.md
