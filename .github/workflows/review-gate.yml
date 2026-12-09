@@ -5,9 +5,11 @@
 name: review-gate
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 permissions:
   checks: read
+  contents: read
+  issues: read
   pull-requests: read   # list the PR commits
 # A newer push to the same PR cancels the run that still polls the older commit.
 concurrency:
@@ -23,12 +25,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        id: merge_checkout
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - name: Wait for both bots, then decide
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.event.pull_request.head.sha }}
           PR: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CHECKOUT_OUTCOME: ${{ steps.merge_checkout.outcome }}
         run: |
           set -euo pipefail
           # Latest check run of one app on this commit, as JSON; "null" when none or on an API error.
@@ -38,22 +51,13 @@ jobs:
           latest() {
             local out
             out=$(gh api "repos/$REPO/commits/$SHA/check-runs?app_id=$1${2:+&check_name=$2}&filter=latest&per_page=100" \
-              --jq '[.check_runs[] | {id, status, conclusion, title: .output.title}] | max_by(.id)') || out=null
+              --jq '[.check_runs[] | {id, head_sha, name, app: {id: .app.id}, status, conclusion, started_at, details_url, title: .output.title, output: {title: .output.title}}] | max_by(.id)') || out=null
             echo "$out"
           }
           # True when CodeRabbit finished a review on any commit of this PR
           # (the commits endpoint returns at most 250 commits).
           cr_reviewed_before() {
-            local shas c n
-            shas=$(gh api --paginate "repos/$REPO/pulls/$PR/commits?per_page=100" --jq '.[].sha') \
-              || { echo "::error::could not list the PR commits"; exit 1; }
-            for c in $shas; do
-              # filter=all: a later failed attempt on a commit does not hide its finished review
-              n=$(gh api "repos/$REPO/commits/$c/check-runs?app_id=347564&check_name=CodeRabbit&filter=all&per_page=100" \
-                    --jq '[.check_runs[] | select(.output.title=="Finished" and .conclusion=="success")] | length') || n=0
-              [ "$n" != 0 ] && return 0
-            done
-            return 1
+            verify_gate reviewed-before
           }
           cr=null; cu=null
           for i in $(seq 1 36); do                     # 36 polls, 30 s apart, the last at 17.5 min
@@ -67,12 +71,916 @@ jobs:
           cr_concl=$(jq -r '.conclusion // "none"' <<<"$cr")
           cu_title=$(jq -r 'if .status=="completed" then .title else "missing" end' <<<"$cu")
           cu_concl=$(jq -r '.conclusion // "none"' <<<"$cu")
+          # Accept an unchanged merge only with two real reviews on its parent.
+          verify_gate() {
+            python3 -I - "$@" <<'MERGE_REVIEW_PY'
+          """Verify PR bot reviews against the current PR base and pure-merge rules."""
+
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from collections.abc import Callable, Sequence
+          from datetime import UTC, datetime
+          from typing import TypedDict, cast
+          from urllib.parse import urlsplit
+
+          CODERABBIT_APP_ID = 347564
+          CUBIC_APP_ID = 1082092
+          REVIEW_GUIDANCE = (
+              "Comment '@coderabbitai full review' and '@cubic-dev-ai review' "
+              "to review this head, then re-run this job."
+          )
+          TIMESTAMP_RE = re.compile(
+              r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
+          )
+          REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+          SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+          ALLOWED_HOSTS: dict[int, str] = {
+              CODERABBIT_APP_ID: "coderabbit.ai",
+              CUBIC_APP_ID: "cubic.dev",
+          }
+
+
+          class CheckRun(TypedDict, total=False):
+              id: int
+              head_sha: str
+              app: dict[str, object] | None
+              name: str
+              status: str
+              conclusion: str | None
+              started_at: str | None
+              completed_at: str | None
+              details_url: str | None
+              output: dict[str, object] | None
+
+
+          class PullRequestInfo(TypedDict):
+              created_at: str
+              base_ref: str
+              last_base_change_at: str | None
+
+
+          class MainActivity(TypedDict, total=False):
+              ref: str
+              activity_type: str
+              before: str
+              after: str
+              timestamp: str
+
+
+          def git(*args: str) -> bytes:
+              return subprocess.check_output(["git", *args], stderr=subprocess.PIPE)
+
+
+          def load_json(text: str | bytes) -> object:
+              return cast(object, json.loads(text))
+
+
+          def parse_timestamp(value: object) -> datetime | None:
+              if not isinstance(value, str) or not TIMESTAMP_RE.fullmatch(value):
+                  return None
+              try:
+                  parsed = datetime.fromisoformat(value)
+              except ValueError:
+                  return None
+              if parsed.tzinfo is None:
+                  return None
+              return parsed.astimezone(UTC)
+
+
+          def parse_pr_number(value: str) -> int:
+              if not re.fullmatch(r"[1-9][0-9]*", value):
+                  raise ValueError("Invalid PR number")
+              return int(value)
+
+
+          def check_matches_pr_url(
+              url: object, repo: str, pr: int, app: int, *, required: bool
+          ) -> bool:
+              if not REPO_RE.fullmatch(repo) or pr <= 0:
+                  return False
+              allowed = ALLOWED_HOSTS.get(app)
+              if allowed is None:
+                  return False
+              if not isinstance(url, str) or not url:
+                  return not required
+              parsed = urlsplit(url)
+              host = (parsed.hostname or "").lower()
+              host_ok = parsed.scheme == "https" and (
+                  host == allowed or host.endswith(f".{allowed}")
+              )
+              if not host_ok:
+                  return False
+              path_matches = bool(
+                  re.fullmatch(
+                      rf"(?:/[^/]+)?/{re.escape(repo)}/pull/{pr}/?",
+                      parsed.path,
+                      re.IGNORECASE,
+                  )
+              )
+              if required:
+                  return path_matches
+              if "/pull/" in parsed.path.lower():
+                  return path_matches
+              return True
+
+
+          def check_in_base_window(check: CheckRun, pr_info: PullRequestInfo) -> tuple[bool, str]:
+              started = parse_timestamp(check.get("started_at"))
+              if started is None:
+                  return False, "missing or invalid review start timestamp"
+              created = parse_timestamp(pr_info["created_at"])
+              if created is None:
+                  raise ValueError("Invalid PR created_at")
+              if started < created:
+                  return False, "review started before this PR was created"
+              last_change_raw = pr_info["last_base_change_at"]
+              if last_change_raw is not None:
+                  last_change = parse_timestamp(last_change_raw)
+                  if last_change is None:
+                      raise ValueError("Invalid base_ref_changed timestamp")
+                  if started <= last_change:
+                      return (
+                          False,
+                          f"review started at or before the base branch change at {last_change_raw}",
+                      )
+              return True, ""
+
+
+          def validate_check_run(
+              check: CheckRun,
+              sha: str,
+              app: int,
+              name: str | None,
+              title: str | None,
+              *,
+              repo: str,
+              pr: int,
+              pr_info: PullRequestInfo,
+              require_success: bool,
+              require_pr_url: bool,
+          ) -> tuple[bool, str]:
+              if check.get("head_sha") != sha:
+                  return False, "check run SHA does not match commit"
+              if (check.get("app") or {}).get("id") != app:
+                  return False, "check run app does not match"
+              if name is not None and check.get("name") != name:
+                  return False, "check run name does not match"
+              if check.get("status") != "completed":
+                  return False, "check run is not completed"
+              if require_success and check.get("conclusion") != "success":
+                  return False, "check run did not succeed"
+              if title is not None and (check.get("output") or {}).get("title") != title:
+                  return False, "check run title does not match"
+              if not check_matches_pr_url(
+                  check.get("details_url"), repo, pr, app, required=require_pr_url
+              ):
+                  return False, f"review does not belong to {repo}#{pr}"
+              return check_in_base_window(check, pr_info)
+
+
+          def check_run_id(check: CheckRun) -> int | None:
+              raw: object = check.get("id")
+              if isinstance(raw, int) and not isinstance(raw, bool):
+                  return raw
+              return None
+
+
+          def winning_review(
+              checks: Sequence[CheckRun],
+              sha: str,
+              app: int,
+              name: str | None,
+              title: str,
+              *,
+              repo: str,
+              pr: int,
+              pr_info: PullRequestInfo,
+          ) -> tuple[bool, CheckRun | None, str]:
+              candidates = [
+                  c
+                  for c in checks
+                  if c.get("head_sha") == sha
+                  and (c.get("app") or {}).get("id") == app
+                  and (name is None or c.get("name") == name)
+              ]
+              if not candidates or any(check_run_id(c) is None for c in candidates):
+                  return False, None, "no matching check run"
+              # GitHub check-run IDs increase with creation; API pagination order is not used.
+              newest = max(candidates, key=lambda c: check_run_id(c) or 0)
+              ok, why = validate_check_run(
+                  newest,
+                  sha,
+                  app,
+                  name,
+                  title,
+                  repo=repo,
+                  pr=pr,
+                  pr_info=pr_info,
+                  require_success=True,
+                  require_pr_url=True,
+              )
+              return ok, (newest if ok else None), why
+
+
+          def reviewed(
+              checks: Sequence[CheckRun],
+              sha: str,
+              app: int,
+              name: str | None,
+              title: str,
+              *,
+              repo: str,
+              pr: int,
+              pr_info: PullRequestInfo,
+          ) -> bool:
+              ok, _, _ = winning_review(
+                  checks, sha, app, name, title, repo=repo, pr=pr, pr_info=pr_info
+              )
+              return ok
+
+
+          def check_runs(
+              repo: str,
+              sha: str,
+              *,
+              app: int | None = None,
+              name: str | None = None,
+          ) -> list[CheckRun]:
+              query = "filter=all&per_page=100"
+              if app is not None:
+                  query = f"app_id={app}&{query}"
+              if name is not None:
+                  query = f"check_name={name}&{query}"
+              pages = cast(
+                  list[dict[str, list[CheckRun]]],
+                  load_json(
+                      subprocess.check_output(
+                          [
+                              "gh",
+                              "api",
+                              "--paginate",
+                              "--slurp",
+                              f"repos/{repo}/commits/{sha}/check-runs?{query}",
+                          ]
+                      )
+                  ),
+              )
+              return [check for page in pages for check in page["check_runs"]]
+
+
+          def pull_request_commits(repo: str, pr: int) -> list[str]:
+              pages = cast(
+                  list[list[dict[str, object]]],
+                  load_json(
+                      subprocess.check_output(
+                          [
+                              "gh",
+                              "api",
+                              "--paginate",
+                              "--slurp",
+                              f"repos/{repo}/pulls/{pr}/commits?per_page=100",
+                          ]
+                      )
+                  ),
+              )
+              shas: list[str] = []
+              for page in pages:
+                  for commit in page:
+                      sha = commit.get("sha")
+                      if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+                          raise ValueError("Invalid PR commit SHA")
+                      shas.append(sha)
+              return shas
+
+
+          def pull_request_info(repo: str, pr: int) -> PullRequestInfo:
+              if not REPO_RE.fullmatch(repo) or pr <= 0:
+                  raise ValueError("Invalid repo or PR number")
+              owner, name = repo.split("/", 1)
+              query = """
+              query($owner: String!, $name: String!, $pr: Int!) {
+                repository(owner: $owner, name: $name) {
+                  pullRequest(number: $pr) {
+                    createdAt
+                    baseRefName
+                    timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 100) {
+                      nodes {
+                        ... on BaseRefChangedEvent {
+                          createdAt
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              """
+              payload_obj = load_json(
+                  subprocess.check_output(
+                      [
+                          "gh",
+                          "api",
+                          "graphql",
+                          "-F",
+                          f"owner={owner}",
+                          "-F",
+                          f"name={name}",
+                          "-F",
+                          f"pr={pr}",
+                          "-f",
+                          f"query={query}",
+                      ]
+                  )
+              )
+              if not isinstance(payload_obj, dict):
+                  raise TypeError("Invalid GraphQL response")
+              payload = cast(dict[str, object], payload_obj)
+              if payload.get("errors"):
+                  raise ValueError("GraphQL error reading PR metadata")
+              data = cast(dict[str, object], payload["data"])
+              repo_node = cast(dict[str, object], data["repository"])
+              pr_node_obj = repo_node["pullRequest"]
+              if not isinstance(pr_node_obj, dict):
+                  raise TypeError("Pull request not found")
+              pr_node = cast(dict[str, object], pr_node_obj)
+              created_at = pr_node.get("createdAt")
+              base_ref = pr_node.get("baseRefName")
+              if (
+                  not isinstance(created_at, str)
+                  or parse_timestamp(created_at) is None
+                  or not isinstance(base_ref, str)
+                  or not base_ref
+              ):
+                  raise ValueError("Invalid PR metadata")
+              timeline = cast(dict[str, object], pr_node["timelineItems"])
+              nodes = cast(list[object], timeline["nodes"])
+              latest_change: tuple[datetime, str] | None = None
+              for node in nodes:
+                  if not isinstance(node, dict):
+                      raise TypeError("Invalid timeline node")
+                  ts_raw = cast(dict[str, object], node).get("createdAt")
+                  ts = parse_timestamp(ts_raw)
+                  if not isinstance(ts_raw, str) or ts is None:
+                      raise ValueError("Invalid BaseRefChangedEvent timestamp")
+                  if latest_change is None or ts > latest_change[0]:
+                      latest_change = (ts, ts_raw)
+              return {
+                  "created_at": created_at,
+                  "base_ref": base_ref,
+                  "last_base_change_at": None if latest_change is None else latest_change[1],
+              }
+
+
+          def main_activity(repo: str) -> list[MainActivity]:
+              if not REPO_RE.fullmatch(repo):
+                  raise ValueError("Invalid repo")
+              raw = load_json(
+                  subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/activity?ref=main&per_page=100"]
+                  )
+              )
+              if not isinstance(raw, list):
+                  raise TypeError("Invalid repository activity response")
+              items = cast(list[object], raw)
+              if any(not isinstance(item, dict) for item in items):
+                  raise TypeError("Invalid repository activity entry")
+              return cast(list[MainActivity], items)
+
+
+          def bases_predate_main_updates(
+              bases: Sequence[str],
+              earliest_review: datetime,
+              activities: Sequence[MainActivity],
+          ) -> tuple[bool, str]:
+              main_events = [a for a in activities if a.get("ref") == "refs/heads/main"]
+              oldest_ts: datetime | None = None
+              for event in main_events:
+                  ts = parse_timestamp(event.get("timestamp"))
+                  if ts is None:
+                      raise ValueError("Invalid repository activity timestamp")
+                  if oldest_ts is None or ts < oldest_ts:
+                      oldest_ts = ts
+                  if ts < earliest_review:
+                      continue
+                  if event.get("activity_type") == "force_push":
+                      return (
+                          False,
+                          f"Main was force-pushed after the parent review. {REVIEW_GUIDANCE}",
+                      )
+                  before = event.get("before")
+                  if (
+                      not isinstance(before, str)
+                      or not SHA_RE.fullmatch(before)
+                      or before == "0" * 40
+                  ):
+                      return (
+                          False,
+                          f"Main history changed after the parent review. {REVIEW_GUIDANCE}",
+                      )
+                  for base in bases:
+                      try:
+                          common = git("merge-base", base, before).decode().strip()
+                      except subprocess.CalledProcessError:
+                          return (
+                              False,
+                              f"Main history changed after the parent review. {REVIEW_GUIDANCE}",
+                          )
+                      if common != base:
+                          return (
+                              False,
+                              f"Main absorbed a branch commit after the parent review. {REVIEW_GUIDANCE}",
+                          )
+              if (
+                  len(activities) >= 100
+                  and oldest_ts is not None
+                  and oldest_ts >= earliest_review
+              ):
+                  return (
+                      False,
+                      f"Main moved more than 100 times since the parent review. {REVIEW_GUIDANCE}",
+                  )
+              return True, ""
+
+
+          def merge_review(
+              main: str,
+              head: str,
+              repo: str,
+              read_checks: Callable[[str, str], list[CheckRun]] = check_runs,
+              *,
+              pr: int,
+              read_pr: Callable[[str, int], PullRequestInfo] = pull_request_info,
+              read_activity: Callable[[str], list[MainActivity]] = main_activity,
+          ) -> tuple[bool, str]:
+              if not all(SHA_RE.fullmatch(sha) for sha in (main, head)):
+                  return False, "Expected full commit SHAs."
+              pr_info = read_pr(repo, pr)
+              if pr_info["base_ref"] != "main":
+                  return False, "The PR does not target main."
+              parents = git("rev-list", "--parents", "-n", "1", head).decode().split()[1:]
+              if len(parents) != 2:
+                  return False, "Head is not a two-parent merge."
+              parent, merged_main = parents
+              if git("merge-base", parent, main).decode().strip() == parent:
+                  return False, "First parent is already on main."
+              if merged_main != main:
+                  return (
+                      False,
+                      (
+                          "Second parent is not the current tip of main. "
+                          "Update the branch from main, or comment '@coderabbitai full review' "
+                          "and '@cubic-dev-ai review' to review this head."
+                      ),
+                  )
+              # The bots saw the diff from the common ancestor at review time.
+              # A commit that main merges from the topic branch is not on the first-parent line.
+              tips = set(git("rev-list", "--first-parent", main).decode().split())
+              bases = git("merge-base", "--all", parent, main).decode().split()
+              if not bases or not tips.issuperset(bases):
+                  return False, f"Main absorbed a branch commit. {REVIEW_GUIDANCE}"
+              try:
+                  tree = git("merge-tree", "--write-tree", parent, merged_main).decode().strip()
+              except subprocess.CalledProcessError as error:
+                  if error.returncode != 1:  # 1 is a conflict; anything else is a git error.
+                      raise
+                  return False, f"The parent merge has conflicts. {REVIEW_GUIDANCE}"
+              if tree != git("rev-parse", f"{head}^{{tree}}").decode().strip():
+                  return (
+                      False,
+                      f"Head differs from the automatic merge tree. {REVIEW_GUIDANCE}",
+                  )
+              if pr_diff(main, parent) != pr_diff(main, head):
+                  return False, f"PR diff changed since the parent. {REVIEW_GUIDANCE}"
+              checks = read_checks(repo, parent)
+              cr_ok, cr_run, cr_why = winning_review(
+                  checks,
+                  parent,
+                  CODERABBIT_APP_ID,
+                  "CodeRabbit",
+                  "Finished",
+                  repo=repo,
+                  pr=pr,
+                  pr_info=pr_info,
+              )
+              if not cr_ok or cr_run is None:
+                  return (
+                      False,
+                      f"CodeRabbit did not complete a valid review on the merge parent ({cr_why}). {REVIEW_GUIDANCE}",
+                  )
+              cu_ok, cu_run, cu_why = winning_review(
+                  checks,
+                  parent,
+                  CUBIC_APP_ID,
+                  None,
+                  "AI review completed",
+                  repo=repo,
+                  pr=pr,
+                  pr_info=pr_info,
+              )
+              if not cu_ok or cu_run is None:
+                  return (
+                      False,
+                      f"cubic did not complete a valid review on the merge parent ({cu_why}). {REVIEW_GUIDANCE}",
+                  )
+              cr_started = parse_timestamp(cr_run.get("started_at"))
+              cu_started = parse_timestamp(cu_run.get("started_at"))
+              if cr_started is None or cu_started is None:
+                  return False, f"Could not read review timestamps. {REVIEW_GUIDANCE}"
+              ok, reason = bases_predate_main_updates(
+                  bases, min(cr_started, cu_started), read_activity(repo)
+              )
+              if not ok:
+                  return False, reason
+              return (
+                  True,
+                  f"Both bots reviewed parent {parent} for this PR base; the PR diff is byte-identical after merging main.",
+              )
+
+
+          def normal_review(
+              sha: str,
+              repo: str,
+              pr: int,
+              base_ref: str,
+              cr: CheckRun,
+              cu: CheckRun,
+              *,
+              read_pr: Callable[[str, int], PullRequestInfo] = pull_request_info,
+          ) -> tuple[bool, str]:
+              if not SHA_RE.fullmatch(sha):
+                  return False, "Expected a full commit SHA."
+              pr_info = read_pr(repo, pr)
+              if pr_info["base_ref"] != base_ref:
+                  return (
+                      False,
+                      f"PR base branch changed from '{base_ref}' to '{pr_info['base_ref']}'. Re-run this job.",
+                  )
+              cu_ok, cu_why = validate_check_run(
+                  cu,
+                  sha,
+                  CUBIC_APP_ID,
+                  None,
+                  "AI review completed",
+                  repo=repo,
+                  pr=pr,
+                  pr_info=pr_info,
+                  require_success=True,
+                  require_pr_url=True,
+              )
+              if not cu_ok:
+                  return (
+                      False,
+                      f"cubic review is not valid for this PR base ({cu_why}). {REVIEW_GUIDANCE}",
+                  )
+              cr_title = (cr.get("output") or {}).get("title")
+              is_finished = cr_title == "Finished"
+              cr_ok, cr_why = validate_check_run(
+                  cr,
+                  sha,
+                  CODERABBIT_APP_ID,
+                  "CodeRabbit",
+                  "Finished" if is_finished else None,
+                  repo=repo,
+                  pr=pr,
+                  pr_info=pr_info,
+                  require_success=is_finished,
+                  require_pr_url=is_finished,
+              )
+              if not cr_ok:
+                  return (
+                      False,
+                      f"CodeRabbit check is not valid for this PR base ({cr_why}). {REVIEW_GUIDANCE}",
+                  )
+              return True, ""
+
+
+          def quota_review(
+              sha: str,
+              repo: str,
+              pr: int,
+              base_ref: str,
+              cr: CheckRun,
+              *,
+              read_pr: Callable[[str, int], PullRequestInfo] = pull_request_info,
+          ) -> tuple[bool, str]:
+              if not SHA_RE.fullmatch(sha):
+                  return False, "Expected a full commit SHA."
+              pr_info = read_pr(repo, pr)
+              if pr_info["base_ref"] != base_ref:
+                  return (
+                      False,
+                      f"PR base branch changed from '{base_ref}' to '{pr_info['base_ref']}'. Re-run this job.",
+                  )
+              cr_ok, cr_why = validate_check_run(
+                  cr,
+                  sha,
+                  CODERABBIT_APP_ID,
+                  "CodeRabbit",
+                  "Finished",
+                  repo=repo,
+                  pr=pr,
+                  pr_info=pr_info,
+                  require_success=True,
+                  require_pr_url=True,
+              )
+              if not cr_ok:
+                  return (
+                      False,
+                      (
+                          f"CodeRabbit review is not valid for this PR base ({cr_why}). "
+                          "Comment '@coderabbitai full review', then re-run this job once that review has finished."
+                      ),
+                  )
+              return True, ""
+
+
+          def read_coderabbit_checks(repo: str, sha: str) -> list[CheckRun]:
+              return check_runs(repo, sha, app=CODERABBIT_APP_ID, name="CodeRabbit")
+
+
+          def reviewed_before(
+              repo: str,
+              pr: int,
+              base_ref: str,
+              *,
+              read_pr: Callable[[str, int], PullRequestInfo] = pull_request_info,
+              read_commits: Callable[[str, int], list[str]] = pull_request_commits,
+              read_checks: Callable[[str, str], list[CheckRun]] = read_coderabbit_checks,
+          ) -> bool:
+              pr_info = read_pr(repo, pr)
+              if pr_info["base_ref"] != base_ref:
+                  return False
+              for sha in read_commits(repo, pr):
+                  for check in read_checks(repo, sha):
+                      ok, _ = validate_check_run(
+                          check,
+                          sha,
+                          CODERABBIT_APP_ID,
+                          "CodeRabbit",
+                          "Finished",
+                          repo=repo,
+                          pr=pr,
+                          pr_info=pr_info,
+                          require_success=True,
+                          require_pr_url=True,
+                      )
+                      if ok:
+                          return True
+              return False
+
+
+          AGENT_REVIEW_RE = re.compile(r"agent-review: pass ([0-9a-f]{40}) (MAC-[0-9]+)")
+          AGENT_REVIEW_ASSOCIATIONS = frozenset({"OWNER", "MEMBER"})
+
+
+          def pull_request_author(repo: str, pr: int) -> str:
+              if not REPO_RE.fullmatch(repo) or pr <= 0:
+                  raise ValueError("Invalid repo or PR number")
+              out = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", ".user.login"]
+              )
+              return out.decode().strip()
+
+
+          def pull_request_comments(repo: str, pr: int) -> list[dict[str, object]]:
+              if not REPO_RE.fullmatch(repo) or pr <= 0:
+                  raise ValueError("Invalid repo or PR number")
+              pages = cast(
+                  list[list[dict[str, object]]],
+                  load_json(
+                      subprocess.check_output(
+                          [
+                              "gh",
+                              "api",
+                              "--paginate",
+                              "--slurp",
+                              f"repos/{repo}/issues/{pr}/comments?per_page=100",
+                          ]
+                      )
+                  ),
+              )
+              return [comment for page in pages for comment in page]
+
+
+          def agent_review(
+              sha: str,
+              repo: str,
+              pr: int,
+              *,
+              read_author: Callable[[str, int], str] = pull_request_author,
+              read_comments: Callable[
+                  [str, int], list[dict[str, object]]
+              ] = pull_request_comments,
+          ) -> tuple[bool, str]:
+              """Accept a head that an independent agent review covers.
+
+              The review is a PR comment whose whole text is
+              `agent-review: pass <head sha> <card id>`. A person with owner or member
+              rights writes it, never the PR author, and the sha ties it to this head:
+              any later push needs a new comment.
+              """
+              if not SHA_RE.fullmatch(sha):
+                  return False, "Expected a full commit SHA."
+              author = read_author(repo, pr)
+              for comment in read_comments(repo, pr):
+                  user = comment.get("user")
+                  if not isinstance(user, dict):
+                      continue
+                  body = comment.get("body")
+                  match = (
+                      AGENT_REVIEW_RE.fullmatch(body.strip()) if isinstance(body, str) else None
+                  )
+                  if (
+                      match is not None
+                      and match.group(1) == sha
+                      and user.get("type") == "User"
+                      and user.get("login") != author
+                      and comment.get("author_association") in AGENT_REVIEW_ASSOCIATIONS
+                  ):
+                      return True, (
+                          f"An independent agent review on card {match.group(2)} covers "
+                          f"head {sha} ({user.get('login')})."
+                      )
+              return False, "No agent-review comment covers this head."
+
+
+          def pr_diff(main: str, head: str) -> bytes:
+              # --binary includes full object IDs and binary payloads. External drivers
+              # and textconv are disabled; repository files are never executed.
+              return git(
+                  "diff",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  "--binary",
+                  "--no-renames",
+                  "--ignore-submodules=none",
+                  "--no-color",
+                  "--src-prefix=a/",
+                  "--dst-prefix=b/",
+                  "--diff-algorithm=myers",
+                  "--unified=3",
+                  f"{main}...{head}",
+              )
+
+
+          def main_sha(repo: str) -> str:
+              data_obj = load_json(
+                  subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/heads/main"])
+              )
+              if not isinstance(data_obj, dict):
+                  raise TypeError("Invalid main ref response")
+              data = cast(dict[str, object], data_obj)
+              obj = data.get("object")
+              if not isinstance(obj, dict):
+                  raise TypeError("Invalid main ref object")
+              sha = cast(dict[str, object], obj).get("sha")
+              if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+                  raise ValueError("Invalid main ref")
+              return sha
+
+
+          def is_merge_tree_error(error: subprocess.CalledProcessError) -> bool:
+              cmd = cast(object, error.cmd)
+              if isinstance(cmd, (list, tuple)):
+                  return "merge-tree" in [str(part) for part in cast(Sequence[object], cmd)]
+              return "merge-tree" in str(cmd)
+
+
+          def parse_check_run_json(raw: str) -> CheckRun:
+              obj = load_json(raw)
+              if not isinstance(obj, dict):
+                  raise TypeError("Invalid check-run JSON")
+              return cast(CheckRun, cast(object, obj))
+
+
+          def main(argv: Sequence[str] = ()) -> int:
+              mode = argv[0] if argv else "merge"
+              try:
+                  repo = os.environ["REPO"]
+                  pr_num = parse_pr_number(os.environ["PR"])
+                  base_ref = os.environ["BASE_REF"]
+                  if mode == "merge":
+                      if base_ref != "main":
+                          accepted, reason = False, "The PR does not target main."
+                      elif main_sha(repo) != os.environ["BASE_SHA"]:
+                          accepted, reason = (
+                              False,
+                              "Main changed since this event; get both bots to review the new head, or redo the merge from the reviewed commit.",
+                          )
+                      else:
+                          pr_info = pull_request_info(repo, pr_num)
+
+                          def static_pr(_repo: str, _pr: int) -> PullRequestInfo:
+                              return pr_info
+
+                          if pr_info["base_ref"] != "main":
+                              accepted, reason = False, "The PR does not target main."
+                          else:
+                              accepted, reason = merge_review(
+                                  os.environ["BASE_SHA"],
+                                  os.environ["SHA"],
+                                  repo,
+                                  pr=pr_num,
+                                  read_pr=static_pr,
+                              )
+                              if accepted and main_sha(repo) != os.environ["BASE_SHA"]:
+                                  accepted, reason = (
+                                      False,
+                                      "Main changed during verification; get both bots to review the new head, or redo the merge from the reviewed commit.",
+                                  )
+                              elif accepted and pull_request_info(repo, pr_num) != pr_info:
+                                  accepted, reason = (
+                                      False,
+                                      f"PR base changed during verification. {REVIEW_GUIDANCE}",
+                                  )
+                      print(f"::{'notice' if accepted else 'warning'}::{reason}")
+                      return 0 if accepted else 1
+                  if mode == "normal":
+                      cr = parse_check_run_json(os.environ["CR_JSON"])
+                      cu = parse_check_run_json(os.environ["CU_JSON"])
+                      accepted, reason = normal_review(
+                          os.environ["SHA"], repo, pr_num, base_ref, cr, cu
+                      )
+                      if not accepted:
+                          print(f"::error::{reason}")
+                      return 0 if accepted else 1
+                  if mode == "quota":
+                      cr = parse_check_run_json(os.environ["CR_JSON"])
+                      accepted, reason = quota_review(
+                          os.environ["SHA"], repo, pr_num, base_ref, cr
+                      )
+                      if not accepted:
+                          print(f"::error::{reason}")
+                      return 0 if accepted else 1
+                  if mode == "agent-review":
+                      accepted, reason = agent_review(os.environ["SHA"], repo, pr_num)
+                      print(f"::{'notice' if accepted else 'warning'}::{reason}")
+                      return 0 if accepted else 1
+                  if mode == "reviewed-before":
+                      return 0 if reviewed_before(repo, pr_num, base_ref) else 1
+                  raise ValueError(f"Unknown mode: {mode}")
+              except subprocess.CalledProcessError as error:
+                  if mode == "agent-review":
+                      reason = (
+                          "Could not read the agent-review comments; the bot review rules decide. "
+                          "Re-run this job to retry."
+                      )
+                  elif mode == "merge" and is_merge_tree_error(error):
+                      reason = (
+                          f"git merge-tree failed (exit {error.returncode}). "
+                          "Re-run this job, or comment '@coderabbitai full review' "
+                          "and '@cubic-dev-ai review' to review this head."
+                      )
+                  else:
+                      reason = (
+                          "Could not verify merge ancestry, diffs, or parent reviews. "
+                          "Re-run this job, or comment '@coderabbitai full review' "
+                          "and '@cubic-dev-ai review' to review this head."
+                      )
+                  level = "warning" if mode in ("merge", "agent-review") else "error"
+                  print(f"::{level}::{reason}")
+                  return 1
+              except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                  reason = (
+                      "Could not read the agent-review comments; the bot review rules decide. "
+                      "Re-run this job to retry."
+                      if mode == "agent-review"
+                      else "Could not verify merge ancestry, diffs, or parent reviews. "
+                      "Re-run this job, or comment '@coderabbitai full review' "
+                      "and '@cubic-dev-ai review' to review this head."
+                  )
+                  level = "warning" if mode in ("merge", "agent-review") else "error"
+                  print(f"::{level}::{reason}")
+                  return 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main(sys.argv[1:]))
+          MERGE_REVIEW_PY
+          }
+          # An independent agent review of this exact head, recorded as a PR comment, also passes.
+          verify_gate agent-review && exit 0
+          if [ "$CHECKOUT_OUTCOME" = success ] &&
+             [ "$cu_title" = "AI review not needed for merge commit" ] &&
+             { [ "$cu_concl" = success ] || [ "$cu_concl" = neutral ] || [ "$cu_concl" = skipped ]; } &&
+             { [ "$cr_title" = "Review skipped: incremental reviews are disabled" ] ||
+               [ "$cr_title" = "Incremental review skipped" ] ||
+               [ "$cr_title" = "Review rate limited" ] ||
+               { [ "$cr_title" = Finished ] && [ "$cr_concl" = success ]; }; } &&
+             { [ "$cr_concl" = skipped ] || [ "$cr_concl" = success ] || [ "$cr_concl" = neutral ]; }; then
+            if verify_gate merge; then
+              exit 0
+            fi
+          fi
           if [ "$cu_title" != "AI review completed" ] || [ "$cu_concl" != success ]; then
             echo "::error::cubic did not complete a review: $cu_title ($cu_concl)"; exit 1
           fi
           case "$cr_concl" in
             failure|cancelled|timed_out|action_required|stale|none) echo "::error::CodeRabbit check did not pass: $cr_title ($cr_concl)"; exit 1 ;;
           esac
+          CR_JSON="$cr" CU_JSON="$cu" verify_gate normal || exit 1
           case "$cr_title" in
             "Finished")
               [ "$cr_concl" = success ] || { echo "::error::CodeRabbit finished without success ($cr_concl)"; exit 1; } ;;
@@ -88,3 +996,383 @@ jobs:
               fi ;;
             *) echo "::error::CodeRabbit did not review: $cr_title ($cr_concl)"; exit 1 ;;
           esac
+      - name: Fail an open bot thread with no reply
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # Fail an open bot thread that has no reply.
+          cat > "${RUNNER_TEMP}/merge_ready.py" <<'MERGE_READY_PY'
+          """Decide whether a pull request is merge-ready."""
+
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from collections.abc import Mapping, Sequence
+
+          Run = Mapping[str, object]
+          BOTS = frozenset({"coderabbitai", "cubic-dev-ai"})
+          PASS_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
+          SPEC = re.compile(r"^([^/\s]+)/([^#\s]+)#(\d+)$")
+          SHA = re.compile(r"[0-9a-f]{40}")
+          THREADS = """
+          query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+            repository(owner: $owner, name: $name) {
+              pullRequest(number: $number) {
+                reviewThreads(first: 100, after: $cursor) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes {
+                    id
+                    isResolved
+                    isOutdated
+                    comments(first: 100) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes { author { login } url }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          """
+          COMMENTS = """
+          query($id: ID!, $cursor: String) {
+            node(id: $id) {
+              ... on PullRequestReviewThread {
+                comments(first: 100, after: $cursor) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes { author { login } url }
+                }
+              }
+            }
+          }
+          """
+
+
+          def text(value: object) -> str:
+              """Return a string field, or an empty string."""
+              if isinstance(value, str):
+                  return value
+              return ""
+
+
+          def record_id(item: Run) -> int:
+              """Return the numeric record id, or -1 when the id is absent."""
+              value = item.get("id")
+              if isinstance(value, int):
+                  return value
+              return -1
+
+
+          def newest(items: Sequence[Run], key: str) -> list[Run]:
+              """Return the newest record for each name."""
+              # A newer run of one name replaces an older run of that name.
+              chosen: dict[str, Run] = {}
+              for item in items:
+                  name = item.get(key)
+                  if not isinstance(name, str):
+                      continue
+                  previous = chosen.get(name)
+                  if previous is None or record_id(item) >= record_id(previous):
+                      chosen[name] = item
+              return list(chosen.values())
+
+
+          def outcome(value: object) -> str:
+              """Return the outcome text, or unknown when it is missing."""
+              if isinstance(value, str) and value:
+                  return value
+              return "unknown"
+
+
+          def blocking_checks(runs: Sequence[Run]) -> list[str]:
+              """Return a reason for each newest check that did not pass.
+
+              A completed check passes only for success, skipped, or neutral.
+              Any other status or conclusion blocks the merge.
+              """
+              reasons: list[str] = []
+              for run in newest(runs, "name"):
+                  url = text(run.get("html_url"))
+                  name = text(run.get("name")) or "check"
+                  if run.get("status") != "completed":
+                      state = text(run.get("status")) or "pending"
+                      reasons.append(f"{url} is {state} ({name})")
+                      continue
+                  conclusion = run.get("conclusion")
+                  if conclusion in PASS_CONCLUSIONS:
+                      continue
+                  reasons.append(f"{url} is {outcome(conclusion)} ({name})")
+              return reasons
+
+
+          def blocking_statuses(statuses: Sequence[Run]) -> list[str]:
+              """Return a reason for each newest commit status that is not success.
+
+              Only a success state passes. Every other state blocks the merge.
+              """
+              reasons: list[str] = []
+              for status in newest(statuses, "context"):
+                  if status.get("state") == "success":
+                      continue
+                  url = text(status.get("target_url"))
+                  name = text(status.get("context")) or "status"
+                  reasons.append(f"{url} is {outcome(status.get('state'))} ({name})")
+              return reasons
+
+
+          def comment_login(comment: Run) -> str | None:
+              """Return the comment author login."""
+              author = comment.get("author") or {}
+              if not isinstance(author, Mapping):
+                  return None
+              login = author.get("login")
+              if isinstance(login, str) and login:
+                  return login
+              return None
+
+
+          def blocking_threads(threads: Sequence[Run]) -> list[str]:
+              """Return a URL for each open bot thread that has no reply."""
+              # The first comment author is coderabbitai or cubic-dev-ai.
+              # A resolved thread passes. An outdated thread passes.
+              # A reply from another author passes.
+              reasons: list[str] = []
+              for thread in threads:
+                  if thread.get("isResolved") or thread.get("isOutdated"):
+                      continue
+                  comments = thread.get("comments") or {}
+                  if not isinstance(comments, Mapping):
+                      continue
+                  nodes = comments.get("nodes") or []
+                  if not isinstance(nodes, Sequence) or isinstance(nodes, str) or not nodes:
+                      continue
+                  first = nodes[0]
+                  if not isinstance(first, Mapping):
+                      continue
+                  author = comment_login(first)
+                  if author not in BOTS:
+                      continue
+                  replied = False
+                  for comment in nodes[1:]:
+                      if isinstance(comment, Mapping) and comment_login(comment) not in (
+                          None,
+                          author,
+                      ):
+                          replied = True
+                          break
+                  if replied:
+                      continue
+                  reasons.append(f"{text(first.get('url'))} has no reply")
+              return reasons
+
+
+          def reasons_for(
+              runs: Sequence[Run], statuses: Sequence[Run], threads: Sequence[Run]
+          ) -> list[str]:
+              """Return every merge-ready failure for these records."""
+              return [
+                  *blocking_checks(runs),
+                  *blocking_statuses(statuses),
+                  *blocking_threads(threads),
+              ]
+
+
+          def gh_json(args: list[str], payload: bytes | None = None) -> object:
+              """Return parsed JSON from the gh api."""
+              env = os.environ.copy()
+              env["CLICOLOR_FORCE"] = "0"
+              env["FORCE_COLOR"] = "0"
+              env["NO_COLOR"] = "1"
+              raw = subprocess.check_output(
+                  ["gh", "api", *args], input=payload, env=env, timeout=60
+              )
+              # This host forces color even when stdout is a pipe.
+              cleaned = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode())
+              return json.loads(cleaned)
+
+
+          def graphql(query: str, variables: dict[str, object]) -> dict[str, object]:
+              """Return one GraphQL object, or stop when GitHub reports an error."""
+              data = gh_json(
+                  ["graphql", "--input", "-"],
+                  json.dumps({"query": query, "variables": variables}).encode(),
+              )
+              if not isinstance(data, dict) or data.get("errors"):
+                  raise TypeError("GitHub does not return the review threads.")
+              return data
+
+
+          def comment_page(thread_id: object, cursor: object) -> tuple[list[object], Run]:
+              """Read one later page of comments on a review thread."""
+              data = graphql(COMMENTS, {"id": thread_id, "cursor": cursor})
+              node = (data.get("data") or {}) if isinstance(data.get("data"), dict) else {}
+              thread = node.get("node") if isinstance(node, dict) else None
+              comments = thread.get("comments") if isinstance(thread, dict) else None
+              if not isinstance(comments, dict):
+                  raise TypeError("GitHub does not return the review threads.")
+              nodes = comments.get("nodes")
+              info = comments.get("pageInfo")
+              if not isinstance(nodes, list) or not isinstance(info, dict):
+                  raise TypeError("GitHub does not return the review threads.")
+              return nodes, info
+
+
+          def fetch_threads(repo: str, number: int) -> list[Run]:
+              """Read every review thread on the pull request."""
+              owner, name = repo.split("/", 1)
+              threads: list[Run] = []
+              cursor: object = None
+              while True:
+                  data = graphql(
+                      THREADS,
+                      {"owner": owner, "name": name, "number": number, "cursor": cursor},
+                  )
+                  repository = (
+                      data["data"]["repository"] if isinstance(data.get("data"), dict) else None
+                  )
+                  pull = repository.get("pullRequest") if isinstance(repository, dict) else None
+                  if not isinstance(pull, dict):
+                      raise TypeError("GitHub does not return the pull request.")
+                  connection = pull.get("reviewThreads")
+                  if not isinstance(connection, dict):
+                      raise TypeError("GitHub does not return the review threads.")
+                  nodes = connection.get("nodes")
+                  info = connection.get("pageInfo")
+                  if not isinstance(nodes, list) or not isinstance(info, dict):
+                      raise TypeError("GitHub does not return the review threads.")
+                  for node in nodes:
+                      if not isinstance(node, dict):
+                          raise TypeError("GitHub does not return the review threads.")
+                      comments = node.get("comments")
+                      if not isinstance(comments, dict):
+                          raise TypeError("GitHub does not return the review threads.")
+                      comment_nodes = comments.get("nodes")
+                      comment_info = comments.get("pageInfo")
+                      if not isinstance(comment_nodes, list) or not isinstance(
+                          comment_info, dict
+                      ):
+                          raise TypeError("GitHub does not return the review threads.")
+                      while comment_info.get("hasNextPage"):
+                          more, comment_info = comment_page(
+                              node.get("id"), comment_info.get("endCursor")
+                          )
+                          comment_nodes.extend(more)
+                      threads.append(
+                          {
+                              "isResolved": node.get("isResolved"),
+                              "isOutdated": node.get("isOutdated"),
+                              "comments": {"nodes": comment_nodes},
+                          }
+                      )
+                  if not info.get("hasNextPage"):
+                      return threads
+                  cursor = info.get("endCursor")
+
+
+          def fetch_check_runs(repo: str, sha: str) -> list[Run]:
+              """Read check runs for one commit."""
+              pages = gh_json(
+                  [
+                      "--paginate",
+                      "--slurp",
+                      f"repos/{repo}/commits/{sha}/check-runs?filter=latest&per_page=100",
+                  ]
+              )
+              if not isinstance(pages, list):
+                  raise TypeError("GitHub does not return the check runs.")
+              runs: list[Run] = []
+              for page in pages:
+                  if not isinstance(page, dict) or not isinstance(page.get("check_runs"), list):
+                      raise TypeError("GitHub does not return the check runs.")
+                  for run in page["check_runs"]:
+                      if not isinstance(run, dict):
+                          raise TypeError("GitHub does not return the check runs.")
+                      runs.append(run)
+              return runs
+
+
+          def fetch_statuses(repo: str, sha: str) -> list[Run]:
+              """Read commit statuses for one commit."""
+              data = gh_json([f"repos/{repo}/commits/{sha}/status"])
+              if not isinstance(data, dict) or not isinstance(data.get("statuses"), list):
+                  raise TypeError("GitHub does not return the commit statuses.")
+              statuses: list[Run] = []
+              for status in data["statuses"]:
+                  if not isinstance(status, dict):
+                      raise TypeError("GitHub does not return the commit statuses.")
+                  statuses.append(status)
+              return statuses
+
+
+          def parse_spec(spec: str) -> tuple[str, int]:
+              """Return the owner/repo and the pull request number."""
+              match = SPEC.fullmatch(spec)
+              if match is None:
+                  raise ValueError("Use OWNER/REPO#N.")
+              return f"{match.group(1)}/{match.group(2)}", int(match.group(3))
+
+
+          def emit(spec: str, reasons: list[str]) -> int:
+              """Print the JSON result and return the exit code."""
+              print(json.dumps({"ready": not reasons, "pr": spec, "reasons": reasons}, indent=2))
+              return 0 if not reasons else 1
+
+
+          def main(argv: Sequence[str] | None = None) -> int:
+              """Return 0 when the pull request is merge-ready."""
+              args = list(sys.argv[1:] if argv is None else argv)
+              if len(args) != 1:
+                  return emit("", ["Use OWNER/REPO#N."])
+              spec = args[0]
+              try:
+                  repo, number = parse_spec(spec)
+                  payload = gh_json([f"repos/{repo}/pulls/{number}"])
+                  head = payload.get("head") if isinstance(payload, dict) else None
+                  sha = head.get("sha") if isinstance(head, dict) else None
+                  if not isinstance(sha, str) or SHA.fullmatch(sha) is None:
+                      raise ValueError("The pull request head is not a commit SHA.")
+                  found = reasons_for(
+                      fetch_check_runs(repo, sha),
+                      fetch_statuses(repo, sha),
+                      fetch_threads(repo, number),
+                  )
+              except subprocess.TimeoutExpired:
+                  return emit(spec, ["GitHub did not answer within 60 seconds."])
+              except subprocess.CalledProcessError:
+                  return emit(spec, ["GitHub did not return the pull request data."])
+              except json.JSONDecodeError:
+                  return emit(spec, ["GitHub returned text that is not JSON."])
+              except (ValueError, TypeError) as error:
+                  return emit(spec, [str(error)])
+              return emit(spec, found)
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          MERGE_READY_PY
+          python3 -I - << 'PY'
+          import importlib.util
+          import os
+          import sys
+          from pathlib import Path
+          path = Path(os.environ["RUNNER_TEMP"]) / "merge_ready.py"
+          spec = importlib.util.spec_from_file_location("merge_ready", path)
+          module = importlib.util.module_from_spec(spec)
+          sys.modules["merge_ready"] = module
+          loader = spec.loader
+          if loader is None:
+              sys.exit(1)
+          loader.exec_module(module)
+          reasons = module.blocking_threads(
+              module.fetch_threads(os.environ["REPO"], int(os.environ["PR"]))
+          )
+          if reasons:
+              for reason in reasons:
+                  print(f"::error::{reason}")
+              sys.exit(1)
+          PY
