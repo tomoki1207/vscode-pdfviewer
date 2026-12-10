@@ -289,7 +289,7 @@
     "vscode:prepublish": "node ./esbuild.config.mjs --production",
     "compile": "tsc -p ./",
     "bundle": "node ./esbuild.config.mjs",
-    "typecheck": "tsc --noEmit -p ./",
+    "typecheck": "bun check --types node --lib es2022 --all",
     "watch": "node ./tools/watch_build.mjs",
     "watch:tsc": "tsc -w -p ./",
     "watch:bundle": "node ./esbuild.config.mjs --watch",
@@ -298,8 +298,8 @@
     "test:compat": "bun run compile && node ./tools/check_pdfjs_runtime_compat.mjs",
     "test:perf": "bun run compile && node ./tools/make_perf_pdf.mjs .work/perf/perf-40pages.pdf && node ./tools/perf_scroll_probe.mjs --assert",
     "lint": "eslint ./src",
-    "format": "prettier --write \"src/**/*.ts\"",
-    "format:check": "prettier --check \"src/**/*.ts\"",
+    "format": "bun fmt src/",
+    "format:check": "bun fmt --check src/",
     "update:pdfjs": "node ./tools/update_pdfjs.mjs",
     "package": "vsce package --no-dependencies",
     "package:scan": "node ./tools/scan_vsix.mjs",
@@ -318,7 +318,6 @@
     "globals": "^15.15.0",
     "ovsx": "1.3.0",
     "playwright-core": "1.63.0",
-    "prettier": "^3.9.10",
     "typescript": "^5.9.3"
   },
   "overrides": {

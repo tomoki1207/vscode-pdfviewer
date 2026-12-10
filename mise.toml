@@ -1,0 +1,7 @@
+[tasks.check]
+description = "Run check: bun fmt, bun check, eslint"
+run = [
+  "bun fmt --check src/",
+  "bun check --types node --lib es2022 --all",
+  "bun run lint",
+]
